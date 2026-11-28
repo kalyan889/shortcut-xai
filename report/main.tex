@@ -1,0 +1,591 @@
+%% ACM workshop paper, sigconf format.
+%% Compile on Overleaf with the official acmart class (pdfLaTeX + BibTeX).
+\documentclass[sigconf]{acmart}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+
+%% Course report: remove ACM copyright block and reference-format box.
+\setcopyright{none}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\acmConference[AI in Health '26]{High-Risk Project Report, AI in Healthcare}{December 2026}{Austin, TX, USA}
+
+\begin{document}
+
+\title{Can SHAP Catch a Cheating Clinical Model? Stress-Testing Explainable AI with Planted Shortcuts and Hidden Biases in a Synthetic ICU Cohort}
+
+\author{[Your Name]}
+\affiliation{%
+  \institution{The University of Texas at Austin}
+  \city{Austin}
+  \state{Texas}
+  \country{USA}}
+\email{[your.email]@utexas.edu}
+
+\begin{abstract}
+Explainable AI (XAI) methods such as SHAP are routinely presented as a safeguard for clinical
+machine learning: if a model learns something it should not, the explanation is supposed to
+reveal it. This claim is hard to test on real electronic health records (EHRs), because the
+true mechanism behind the data is unknown, so nobody can say whether an explanation is
+correct. We took a deliberately risky route around this problem. We built a synthetic
+intensive-care cohort in which the \emph{true} deterioration risk is an exactly known
+additive function of 15 clinical variables, which gives exact ground-truth Shapley values for
+every patient. Into this world we planted three realistic failure modes: (1)~a
+process-of-care \emph{shortcut} that leaks the outcome at the development hospital only,
+either in one column or spread across four innocuous workflow counts; (2)~pulse-oximetry
+\emph{measurement bias} in one patient group; and (3)~\emph{label bias} (under-diagnosis)
+in the same group. We trained logistic regression, gradient boosting, and neural network
+models (nearly 700 trained models in total), explained them with an interventional Shapley
+estimator we implemented and validated against brute-force exact values ($r>0.99$), and
+tested four explanation-guided or fairness-motivated fixes. SHAP reliably exposed a shortcut
+held in a single column (rank 1--2 whenever it cost $\geq$2 AUROC points at an external
+site), and its share of attribution predicted the external performance drop ($r=0.94$).
+The \emph{same} leakage spread over four features stayed out of a top-5 review in 73\% of
+models at moderate strength. Grouped attributions with a permutation-null threshold
+caught it in every model once $\rho\geq0.5$, with no false alarms. Measurement and label bias were effectively
+invisible to SHAP: the two biases \emph{cancelled} in the attribution of the group variable
+while their harm \emph{added up} (the model missed 48\% of true deteriorations in the affected
+group versus 28\% in the other). Only a small gold-standard chart audit (5\% of patients)
+restored both equal sensitivity and calibration. Some parts of our approach failed, and
+we report those failures as well. We conclude that SHAP is a good \emph{shortcut
+detector} once attributions are grouped by feature type, but not a fairness audit.
+\end{abstract}
+
+\ccsdesc[500]{Computing methodologies~Machine learning}
+\ccsdesc[300]{Applied computing~Health informatics}
+\ccsdesc[300]{Social and professional topics~Computing / technology policy}
+
+\keywords{explainable AI, SHAP, Shapley values, shortcut learning, algorithmic fairness,
+synthetic data, clinical risk prediction, pulse oximetry, label bias}
+
+\maketitle
+
+%% =====================================================================
+\section{Introduction}
+%% =====================================================================
+
+In 2021, an external validation of a proprietary sepsis model deployed at hundreds of US
+hospitals found that it performed far worse than its developer had reported, missing
+about two-thirds of sepsis cases while alerting on 18\% of all hospitalized patients~\cite{wong2021epic}.
+In imaging, models trained to detect pneumonia~\cite{zech2018pneumonia} and
+COVID-19~\cite{degrave2021shortcuts} were shown to rely on hospital-specific artifacts
+(scanner tokens, patient positioning, laterality markers) instead of lung pathology. These
+are examples of \emph{shortcut learning}~\cite{geirhos2020shortcut}: the model finds a
+feature that is predictive in the training data for the wrong reason, and that feature stops
+working when the model is moved to a new hospital.
+
+EHR data are full of such features. What gets measured, when, and how often reflects
+clinicians' \emph{suspicion} as much as the patient's physiology. Agniel et al.\ showed that
+the timing of a laboratory order can predict survival better than the laboratory value
+itself~\cite{agniel2018biases}. EHR data also carry \emph{biases} that are not shortcuts at
+all. Pulse oximeters over-estimate oxygen saturation in Black patients, so occult hypoxemia
+is missed about three times as often~\cite{sjoding2020pulseox}. When the training label is
+itself a biased proxy, a model can be accurate and still systematically under-serve a
+population~\cite{obermeyer2019dissecting}.
+
+The standard response is ``use explainable AI''. Shapley-value explanations
+(SHAP)~\cite{lundberg2017unified,lundberg2020trees} are now the default way of showing
+clinicians and regulators what a model relies on, and they were central to the discovery of
+the COVID-19 shortcuts~\cite{degrave2021shortcuts}. Others are skeptical:
+explanations may be unreliable at the level of an individual patient~\cite{ghassemi2021falsehope}, can
+miss spurious correlations that the auditor did not already suspect~\cite{adebayo2022posthoc}, and Shapley
+values have known conceptual problems as importance measures~\cite{kumar2020problems}.
+
+\textbf{The problem we wanted to solve.} The two camps rarely meet on the same evidence,
+because on real clinical data \emph{no one knows the ground truth}. If SHAP says lactate
+matters most, we cannot check whether it really does. Our project tackles this directly:
+\emph{construct a clinical world where the truth is known exactly, deliberately corrupt it
+in realistic ways, and grade the explanations.} We ask four research questions:
+
+\begin{itemize}
+\item \textbf{RQ1 (Detection).} When a model uses a shortcut, does SHAP rank the shortcut
+highly, and does the size of its attribution predict how much performance is lost at a new
+hospital?
+\item \textbf{RQ2 (Faithfulness).} How close are SHAP explanations to the \emph{true} causal
+attributions, patient by patient?
+\item \textbf{RQ3 (Repair).} Does dropping features that SHAP flags actually restore external
+performance?
+\item \textbf{RQ4 (Bias).} Can SHAP reveal measurement bias and label bias, and which
+mitigation actually closes the resulting fairness gap?
+\end{itemize}
+
+\textbf{Why this project was high-risk for us.} We had never built a clinical simulator
+or implemented Shapley estimation, and several things could have sunk the project. The
+\texttt{shap} library was not available in our compute environment, so we wrote and
+validated our own estimator. The simulator could have been too easy (every method works)
+or too artificial to say anything. And we committed to the experimental design before
+knowing whether SHAP would look good or bad. Several of our ideas did fail; we report them in
+Section~\ref{sec:discussion}.
+
+\textbf{Contributions.} (i)~An open, fully specified synthetic ICU testbed with exact
+ground-truth Shapley values, planted shortcuts of controllable strength and shape, and
+planted measurement and label bias. (ii)~A 150-model shortcut study showing that SHAP detects
+\emph{concentrated} shortcuts well but misses \emph{distributed} ones, and that
+\emph{grouped, null-calibrated} attribution fixes this. (iii)~Evidence that two common
+clinical biases are invisible to SHAP and can even cancel each other in the explanation. A
+5\% gold-standard audit closes the gap, whereas fairness-through-unawareness and
+group-specific thresholds do not. (iv)~A semi-synthetic replication on a real clinical
+dataset.
+
+%% =====================================================================
+\section{Related Work}
+%% =====================================================================
+
+\textbf{SHAP in clinical prediction.} Lundberg and Lee unified several attribution methods
+under the Shapley value~\cite{lundberg2017unified}. Lee's lab then used SHAP to explain a
+real-time intra-operative hypoxaemia predictor to anesthesiologists~\cite{lundberg2018hypoxaemia}
+and introduced TreeSHAP for global understanding of mortality and kidney-disease
+models~\cite{lundberg2020trees}. Related surveys cover how such values are defined
+(observational vs.\ interventional ``removal'')~\cite{covert2021removing} and how they are
+estimated~\cite{chen2023algorithms}. These works show that SHAP explanations can be
+\emph{useful} to clinicians. Usefulness, however, is not the same as correctness, and the
+clinical studies could not measure correctness because they had no ground truth.
+
+\textbf{Explanations as shortcut detectors.} DeGrave, Janizek and Lee used saliency maps
+and generative counterfactuals to show that COVID-19 chest X-ray classifiers relied on
+laterality tokens and image borders, and that these models failed on external
+data~\cite{degrave2021shortcuts}. This is the closest prior work to ours in spirit:
+XAI was used as a \emph{debugging} tool, not just a reporting tool. In contrast, Adebayo et
+al.\ planted spurious signals into image datasets and found that post hoc explanations often
+failed to reveal a spurious correlation unless the user already knew what to look
+for~\cite{adebayo2022posthoc} (see also~\cite{adebayo2018sanity}). We bring this
+``plant-and-detect'' methodology to \emph{tabular EHR data}, where the shortcuts arise from
+clinical workflows, and we add something neither study had: an exact ground truth for the
+\emph{non-shortcut} part of the model.
+
+\textbf{Evaluating explanations against ground truth.} OpenXAI evaluates attribution
+methods on synthetic data with known feature importance~\cite{agarwal2022openxai}, and
+Janzing et al.\ argue that ``true'' feature relevance is a causal question that depends on
+how features are removed~\cite{janzing2020causal}. Following that argument, we use
+\emph{interventional} Shapley values for both the model and the truth, so that the two are
+directly comparable.
+
+\textbf{Measurement and label bias in health.} Obermeyer et al.\ showed that using cost as
+a proxy label for health need caused a widely used algorithm to under-refer Black
+patients~\cite{obermeyer2019dissecting}. Sjoding et al.\ documented pulse-oximetry
+over-reading in Black patients~\cite{sjoding2020pulseox}. Gichoya et al.\ showed that models
+can infer race even from images where humans cannot~\cite{gichoya2022race}. We combine
+these two bias mechanisms with shortcut learning in one testbed, and we ask a question
+these papers did not: \emph{would an explanation have warned us?}
+
+%% =====================================================================
+\section{Methodology}
+%% =====================================================================
+
+Figure~\ref{fig:workflow} summarizes the pipeline. All code is in Python with
+scikit-learn~\cite{pedregosa2011sklearn}; every experiment is reproducible from one command
+(\texttt{python experiments.py all}, $\approx$7\,min on two CPU cores).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_workflow.pdf}
+  \caption{Study workflow. A simulator with a known additive risk function (1) is corrupted
+  with planted shortcuts (2a) or biases (2b). Models are trained at a development site (A)
+  and tested both there and at a deployment site (B) where the shortcut no longer holds (3).
+  Our Shapley estimator explains each model, and the result is compared with the exact true
+  attribution (4). Finally, we test whether the explanations detect the problem and whether
+  explanation-guided fixes repair it (5). The pipeline is repeated on a real dataset with a
+  planted shortcut (E3).}
+  \Description{Flow diagram with five stages: simulator, planting shortcuts and biases, training, explaining, and auditing.}
+  \label{fig:workflow}
+\end{figure*}
+
+\subsection{A Synthetic ICU Cohort with Known Truth}
+Each patient has age, sex, a binary group membership $G$ (30\% of patients; it stands for a
+population, such as patients with darker skin, who are affected by the biases below),
+three comorbidities (CHF, CKD, diabetes), and a latent illness severity
+$s\sim\mathcal{N}(0,1)$ that rises with age and comorbidity. Eight bedside variables are
+generated from $s$ plus noise: heart rate, respiratory rate, temperature, mean arterial
+pressure, lactate, creatinine, white-cell count, oxygen saturation (SpO$_2$), and Glasgow
+coma score. These variables are therefore correlated with one another, as in real ICU data.
+
+The true probability of deterioration is
+\begin{equation}
+\operatorname{logit} P(Y{=}1\mid x) = \beta_0 + \sum_{j=1}^{15} g_j(x_j),
+\label{eq:truth}
+\end{equation}
+where the $g_j$ are clinically shaped functions: linear for heart rate, respiratory rate,
+blood pressure, GCS and SpO$_2$; logarithmic for lactate and creatinine; U-shaped for
+temperature; V-shaped for white-cell count; and step functions for comorbidities.
+Sex and $G$ have $g_j\equiv 0$: they carry \emph{no} causal risk. The intercept
+gives a deterioration rate of 12.6\%, and the true risk alone achieves AUROC~$\approx$0.91,
+which is an upper bound for any model. Because Eq.~\ref{eq:truth} is additive, the exact
+interventional Shapley value of the true log-odds for patient $x$ with background
+distribution $\mathcal{B}$ is simply
+\begin{equation}
+\phi^{\text{true}}_j(x) = g_j(x_j) - \mathbb{E}_{b\sim\mathcal{B}}\big[g_j(b_j)\big],
+\end{equation}
+and it is exactly zero for every feature without a causal effect. This closed form is what
+makes the study possible.
+
+\subsection{Planted Failure Modes}
+\textbf{Concentrated shortcut.} We add a binary \texttt{stat\_order\_flag} (``a STAT-priority
+order was placed in the first 6 hours''). At site~A, clinicians' gestalt anticipates the
+outcome: $P(\text{flag}=1)=0.2+0.6\rho Y$, with shortcut strength $\rho\in[0,1]$. At
+site~B, an EHR protocol fires STAT orders for every sepsis-screen hit, so the flag is
+independent of $Y$ while its overall frequency is unchanged. Its true attribution is zero.
+
+\textbf{Distributed shortcut.} Here the same kind of leakage is spread over four count features
+(\texttt{n\_lab\_draws}, \texttt{n\_vitals\_charted}, \texttt{note\_length},
+\texttt{n\_orders}), each Poisson with a mean inflated by a factor $1+0.18\rho Y$ at site~A.
+The factor 0.18 was chosen so that, at $\rho=1$, the internal AUROC gain is roughly
+comparable to the concentrated case. We set this before looking at any explanation results.
+
+\textbf{Measurement bias.} For patients with $G=1$, measured SpO$_2$ equals true SpO$_2$ plus
+$\delta=3$ points (plus noise), capped at 100\%, mirroring~\cite{sjoding2020pulseox}. Risk
+depends on \emph{true} SpO$_2$, but models only see the measured value.
+
+\textbf{Label bias.} A fraction $u\in\{0, 0.25, 0.5\}$ of true deteriorations in group $G=1$
+are recorded as negatives (under-diagnosis / under-coding). Models are trained on these
+recorded labels but \emph{evaluated against true labels}.
+
+\subsection{Models and Protocol}
+We train three model families: logistic regression (LR, standardized inputs),
+histogram gradient boosting (GBM, 300 trees, learning rate 0.05), and a two-layer MLP
+(64--32 units, early stopping). Each model is trained on 20{,}000 site-A patients and tested
+on 10{,}000 fresh site-A patients and 10{,}000 site-B patients. We repeat this with 5 random
+seeds for every setting. The shortcut experiment (E1) covers 2 shortcut types $\times$ 5
+strengths $\times$ 5 seeds $\times$ 3 models = 150 models, plus 200 GBMs retrained for the
+repairs and null models. E2 trains about 240 GBMs (6 bias settings $\times$ 5 seeds $\times$ 5
+methods, with several refits for the audit) and E3 another 100, so the study trains nearly 700
+models in total.
+
+\subsection{Shapley Estimation (Implemented from Scratch)}
+We estimate interventional Shapley values of each model's \emph{log-odds} output with
+antithetic permutation sampling~\cite{strumbelj2014explaining,mitchell2022sampling}. For a
+patient $x$, we draw a random permutation $\pi$ and a background patient $b$, walk from $b$ to
+$x$ switching one feature at a time in the order $\pi$, and credit each feature with the
+change in model output. The reversed permutation is used as an antithetic pair. Our
+vectorized implementation evaluates all $d{+}1$ hybrid patients of a walk in one batch.
+We use 16 antithetic permutation pairs, 200 background patients drawn from the training
+set, and explain 300 test patients per model.
+
+\textbf{Validation (E0).} We compared the estimator against \emph{brute-force exact} Shapley
+values, which require all $2^{16}=65{,}536$ coalitions, for 5 patients $\times$ 3 model
+types, and against the closed form $\beta_j(x_j-\bar b_j)$ for logistic regression.
+Figure~\ref{fig:e0} shows convergence. At our setting (16 pairs) the per-patient correlation
+with exact values is 0.956--0.974, and at 128 pairs it exceeds 0.996. Global importances,
+averaged over 300 patients, are much more stable than single-patient estimates.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig2_estimator_validation.pdf}
+  \caption{Validation of our Shapley estimator against brute-force exact Shapley values
+  (65{,}536 coalitions). Mean over 5 patients per model.}
+  \Description{Line chart: correlation with exact Shapley values rises from about 0.75 to above 0.99 as the number of permutations grows.}
+  \label{fig:e0}
+\end{figure}
+
+\subsection{Metrics}
+\textbf{Detection:} the global SHAP share of the shortcut feature(s),
+$\sum_{j\in S}\overline{|\phi_j|}/\sum_j \overline{|\phi_j|}$, and the best rank of any shortcut
+feature. \textbf{Harm:} the AUROC drop from site~A to site~B. \textbf{Faithfulness:} Spearman
+correlation between model and true global importance (all features, and clinical features
+only), and the mean per-patient Pearson correlation between $\phi$ and $\phi^{\text{true}}$
+over clinical features. \textbf{Fairness:} the true-positive-rate (TPR) gap between groups
+(equal opportunity~\cite{hardt2016equality}) at an alert threshold that flags the top 15\%
+of patients, and calibration in each group as the observed/expected ratio (O/E; 1 means
+perfectly calibrated, 2 means the model predicts half the true risk). All fairness metrics
+use \emph{true} labels.
+
+\subsection{Explanation-Guided and Fairness Mitigations}
+\textbf{For shortcuts (GBM):} \emph{Top-5 review}: a reviewer reads the five highest-SHAP
+features and removes any that are process-of-care rather than physiology.
+\emph{Grouped SHAP}: features are grouped by a simple taxonomy (demographics, physiology,
+comorbidity, process-of-care). The whole process-of-care group is removed if its total SHAP
+share exceeds a \emph{null share} by 5 points. The null share is obtained by retraining with
+that group's columns randomly permuted, which measures how much attribution pure noise
+columns attract. \emph{Oracle}: remove the true shortcut features.
+
+\textbf{For bias (GBM):} M0~baseline; M1~fairness through unawareness (remove $G$);
+M2~group-specific thresholds chosen on a validation split to equalize TPR on
+\emph{recorded} labels; M3~\emph{gold-standard audit}: a chart review of 1{,}000 random
+training patients (5\%) yields their true outcome and an arterial blood-gas SaO$_2$. From
+these we estimate the oximeter offset $\hat\delta$ (subtracted from group-$G$ SpO$_2$
+everywhere) and the under-diagnosis rate $\hat u$. We then soft-relabel group-$G$ recorded
+negatives with posterior $q=\hat u p/(\hat u p + 1 - p)$ in three EM-style rounds, in the spirit of
+noisy-label correction~\cite{natarajan2013noisy}. M4~oracle: train on true labels and
+true SpO$_2$.
+
+\subsection{Semi-Synthetic Check on Real Data (E3)}
+To check that our findings are not an artifact of the simulator, we used the real Wisconsin
+Diagnostic Breast Cancer dataset~\cite{street1993nuclear} (569 tumors, 30 nuclear-morphology
+features). We added a \texttt{scanner\_site} feature that equals 1 with probability
+$0.2+0.6\rho Y$ in the training split and in an i.i.d.\ test copy, and is independent of $Y$ in a
+shifted test copy (10 random 60/40 splits per $\rho$; LR and GBM).
+
+%% =====================================================================
+\section{Results}
+%% =====================================================================
+
+\subsection{RQ1: SHAP Detects Concentrated Shortcuts, and Their Size Predicts Harm}
+Table~\ref{tab:e1} and Figure~\ref{fig:e1} summarize E1. With no shortcut ($\rho=0$), all
+three model families reach AUROC 0.905--0.908 at \emph{both} sites, close to the 0.91
+oracle. As $\rho$ grows, the shortcut makes the model look \emph{better} at home (GBM:
+0.908$\to$0.947) and worse away (0.908$\to$0.864), a swing of 8.3 AUROC points. This is the
+same pattern as the deployed sepsis model~\cite{wong2021epic}.
+
+For the concentrated flag, SHAP raises the alarm early. At $\rho=0.5$, where the external
+drop is still only 2 points, the flag is ranked 1st or 2nd in every model of every family
+(15/15). At $\rho=1$ it receives 26--30\% of all attribution mass. Across the 75 models, the
+shortcut's SHAP share correlates with the external AUROC drop at $r=0.94$
+(Fig.~\ref{fig:e1}b): the explanation tells us \emph{how much} the model relies on the
+shortcut, not only \emph{that} it does.
+
+\begin{table}[t]
+\caption{E1 summary at shortcut strength $\rho=1$ (mean $\pm$ SD over 5 seeds). ``Share'':
+fraction of global SHAP mass on shortcut feature(s); ``Rank'': best rank of a shortcut
+feature among 16 or 19 features.}
+\label{tab:e1}
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{llcccc}
+\toprule
+Shortcut & Model & AUROC A & AUROC B & Share & Rank\\
+\midrule
+\multirow{3}{*}{Concentr.} & LR  & .947$\pm$.001 & .861$\pm$.004 & .30 & 1.0\\
+                           & GBM & .947$\pm$.001 & .864$\pm$.003 & .30 & 1.0\\
+                           & MLP & .948$\pm$.001 & .870$\pm$.005 & .26 & 1.0\\
+\midrule
+\multirow{3}{*}{Distrib.}  & LR  & .935$\pm$.003 & .876$\pm$.010 & .38 & 1.6\\
+                           & GBM & .934$\pm$.004 & .889$\pm$.007 & .30 & 3.4\\
+                           & MLP & .935$\pm$.004 & .877$\pm$.009 & .35 & 1.8\\
+\midrule
+None ($\rho{=}0$) & GBM & .908$\pm$.004 & .908$\pm$.006 & .00 & 15.6\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_shortcut_detection.pdf}
+  \caption{RQ1. (a)~The shortcut inflates internal (site A) and deflates external (site B)
+  AUROC. (b)~Across all 150 models, the SHAP share of the shortcut tracks the external
+  AUROC drop (within-type $r=0.94$ concentrated, $0.89$ distributed). At equal share, distributed
+  shortcuts (triangles) do less damage. (c)~The best-ranked shortcut feature for the GBM: the
+  concentrated flag enters the top 5 by $\rho=0.5$, while the distributed counts stay
+  outside the top 5 until $\rho=1$.}
+  \Description{Three panels showing AUROC versus shortcut strength, a scatter of SHAP share against AUROC drop, and shortcut rank versus strength.}
+  \label{fig:e1}
+\end{figure*}
+
+\textbf{But SHAP misses distributed shortcuts at the feature level.} When the same kind of
+leakage is spread over four plausible-looking workflow counts, \emph{no single count} looks
+alarming. At $\rho=0.5$, a shortcut feature appears in the top five for only 4 of 15 models
+(27\%), and for 10 of 15 (67\%) at $\rho=0.75$. For the GBM the best-ranked count sits at
+position 8.8 on average at $\rho=0.5$, and no single count receives more than 9\% of
+attribution even at $\rho=1$. Yet the four counts together hold 30\% of attribution, the
+same as the concentrated flag (Table~\ref{tab:e1}, Fig.~\ref{fig:e5}). A reviewer who reads a ranked
+bar chart feature by feature, which is how SHAP summaries are usually read, would miss it.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig5_importance_example.pdf}
+  \caption{Global SHAP importance of a GBM (seed 0, $\rho=1$) next to the exact true
+  attribution. Left: the concentrated flag dominates and is obviously suspicious. Right:
+  four workflow counts (red) are mixed in among the vital signs. Each looks modest on its
+  own, but together they hold as much attribution as the flag on the left.}
+  \Description{Two horizontal bar charts comparing model SHAP importance with true importance per feature.}
+  \label{fig:e5}
+\end{figure*}
+
+\subsection{RQ2: Explanations Are Faithful Where the Model Is Honest}
+Including the shortcut, the rank agreement between SHAP and true global importance falls
+as $\rho$ grows (GBM concentrated: Spearman 0.94$\to$0.63; LR distributed:
+0.90$\to$0.16). This is expected, since the true attribution of a shortcut is zero. The more
+interesting result is that on the \emph{clinical} features faithfulness barely changes. The
+clinical-only Spearman stays at 0.93--0.95 for GBM, and the per-patient correlation between
+$\phi$ and $\phi^{\text{true}}$ stays at 0.84--0.89 for all models and all $\rho$. So SHAP
+explains the clinical part of a cheating model accurately, and the cheating is
+concentrated in the shortcut features. This is both reassuring and dangerous: an auditor who
+only looks at whether the \emph{clinical} explanations ``make sense'' will be reassured by a
+shortcut model. Note also that LR's clinical faithfulness ($\approx$0.86) is lower than GBM's.
+This is not an explanation error: a linear model cannot represent the U-shaped temperature
+risk, and SHAP correctly reports that the \emph{model} differs from the truth.
+
+\subsection{RQ3: Fixing What SHAP Finds}
+Figure~\ref{fig:mitig} shows external AUROC after each repair. For the concentrated
+shortcut, the top-5 review catches the flag at every $\rho\geq0.5$ and removing it restores
+site-B AUROC to the oracle level (0.908 vs.\ 0.864 unrepaired at $\rho=1$). For the
+distributed shortcut the top-5 review does \emph{nothing} for $\rho\le0.75$ (no feature is in
+the top 5). At $\rho=1$ it removes on average 1.8 of the 4 counts, and the remaining counts
+keep the model biased (0.897 vs.\ 0.908 oracle).
+
+\emph{Grouped, null-calibrated SHAP} fixes this. The permutation null shows that four pure-noise
+count columns attract about 3\% of GBM attribution, a non-trivial floor that a fixed
+threshold would have to guess. Using null + 5 points, the process-of-care group was flagged
+in 100\% of models for $\rho\geq0.5$ for both shortcut types (and 80\% of distributed cases
+at $\rho=0.25$, where the external drop is only 0.3 points) and in 0\% of the 10 models with $\rho=0$ (no false alarms). Removing the
+flagged group restored the oracle AUROC in every case.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_mitigation.pdf}
+  \caption{RQ3. External (site B) AUROC of GBM models after each SHAP-guided repair (mean of
+  5 seeds). Feature-level top-5 review fails on the distributed shortcut. Grouped SHAP with
+  a permutation-null threshold matches the oracle everywhere.}
+  \Description{Grouped bar charts of external AUROC for four repair strategies at four shortcut strengths.}
+  \label{fig:mitig}
+\end{figure*}
+
+\subsection{RQ4: Measurement and Label Bias Are Invisible to SHAP}
+Table~\ref{tab:e2} and Figure~\ref{fig:bias} report E2 for the GBM. With 50\% under-diagnosis
+in group $G$, the baseline model detects 71\% of true deteriorations in the other group but
+only 54\% in group $G$ (gap 0.18), and it under-predicts group-$G$ risk by almost half
+(O/E 1.86). Adding oximeter bias widens the gap to 0.20. Overall AUROC barely moves (0.908$\to$0.900),
+so a standard performance report would not raise any concern.
+
+\begin{table}[t]
+\caption{E2 (GBM, true labels, 5 seeds). TPR gap = TPR$_{\text{other}}-$TPR$_G$ at a
+top-15\% alert threshold; O/E$_G$ = observed/predicted events in group $G$.}
+\label{tab:e2}
+\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{$u{=}0.5$, $\delta{=}0$} & \multicolumn{2}{c}{$u{=}0.5$, $\delta{=}3$}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Method & TPR gap & O/E$_G$ & TPR gap & O/E$_G$\\
+\midrule
+M0 Baseline           & .177$\pm$.023 & 1.86 & .197$\pm$.025 & 1.89\\
+M1 Drop group         & .008$\pm$.022 & 1.23 & .166$\pm$.029 & 1.68\\
+M2 Group thresholds   & .012$\pm$.033 & 1.95 & .028$\pm$.030 & 1.96\\
+M3 Gold audit (5\%)   & $-$.038$\pm$.080 & 0.93 & $-$.028$\pm$.089 & 0.96\\
+M4 Oracle labels      & $-$.004$\pm$.017 & 1.04 & $-$.004$\pm$.017 & 1.04\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig6_bias.pdf}
+  \caption{RQ4. (a)~TPR gap on true labels for four bias settings. (b)~Calibration in
+  group $G$. Only the gold-label audit brings both close to the ideal values (0 and 1). (c)~SHAP
+  attribution of SpO$_2$ for truly hypoxemic (SpO$_2^{\text{true}}<93$) group-$G$ patients
+  under oximeter bias, against the exact truth. The model's explanation gives hypoxemia
+  58--70\% less credit than it deserves, but this can only be seen when the true attribution is known.}
+  \Description{Three panels: bar chart of TPR gaps by method, line chart of calibration ratios, and bar chart comparing true and model attribution of SpO2.}
+  \label{fig:bias}
+\end{figure*}
+
+\textbf{What does SHAP show?} Under label bias alone, the $G$ feature does receive a
+negative attribution in group-$G$ patients ($-0.29$ log-odds at $u=0.5$). However, it ranks only
+8th of 16 features with 6.6\% of attribution, and a reviewer could easily read it as a real
+risk difference. The most striking finding is what happens when the two biases are
+\emph{combined}. Oximeter over-reading alone teaches the model that group-$G$ patients with
+normal-looking SpO$_2$ are riskier than they appear, so $G$ gets a \emph{positive} attribution
+($+0.18$). Under-diagnosis pushes it \emph{negative}. Together they \emph{cancel}: $G$ falls to
+rank 11 with 1.6\% of attribution and a mean of $-0.06$, while the harm (TPR gap 0.20)
+is the largest in the study. Similarly, SpO$_2$ remains one of the two top-ranked features overall, so
+a global SHAP summary looks clinically reasonable. Only by comparing with the true attribution
+can we see that the model credits hypoxemia in group-$G$ patients with 0.33--0.47 log-odds
+instead of the true 1.11 (Fig.~\ref{fig:bias}c). In practice the true attribution is never
+available.
+
+\textbf{Mitigations.} Removing the group variable (M1) closed the gap under pure label bias
+but spread the under-prediction to everyone (O/E 1.18 for the non-$G$ group). Under oximeter
+bias it made things \emph{worse} (gap 0.032$\to$0.082 at $u=0$), because the model can no
+longer learn to discount over-read SpO$_2$ values. Group thresholds (M2) closed the TPR gap
+cosmetically, but the risk scores stayed wrong by a factor of two (O/E 1.95). This
+matters whenever clinicians read the probability itself rather than a binary alert. The
+5\% gold audit (M3) was the only method that approached the oracle on all three axes: TPR
+gap 0.005--0.018 at $u=0.25$, O/E 0.93--1.06, and AUROC among the highest of the non-oracle
+methods (0.905--0.907).
+
+\subsection{Real-Data Check (E3)}
+On the breast-cancer data (Fig.~\ref{fig:e3}), the planted \texttt{scanner\_site} rose in
+SHAP rank as $\rho$ increased and reached the top 5 in 10/10 LR and 7/10 GBM splits at
+$\rho=1$ (mean rank 1.6 and 5.1 of 31). This replicates RQ1 on real clinical features. There
+was a twist: the external AUROC drop was only 0.5 points, because the 30 real features
+already separate the classes almost perfectly (AUROC 0.99). SHAP \emph{correctly} reported
+that the model uses the shortcut, but this did not translate into much harm. The share-to-harm
+relationship of Fig.~\ref{fig:e1}b therefore depends on how much real signal is available, and a
+high-ranked shortcut is a reason to test externally, not proof of failure.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig7_real_data.pdf}
+  \caption{E3, real Wisconsin breast-cancer data with a planted scanner-site shortcut (10
+  splits). SHAP ranks the shortcut highly, yet the external AUROC drop stays below 1 point.}
+  \Description{Two line charts: SHAP rank of the scanner feature improves with shortcut strength, while the AUROC drop stays small.}
+  \label{fig:e3}
+\end{figure}
+
+%% =====================================================================
+\section{Discussion: What Worked, What Failed}
+\label{sec:discussion}
+%% =====================================================================
+
+\textbf{Lessons for practitioners.} (1)~Report SHAP \emph{per feature group} (physiology,
+process-of-care, demographics), and compare each group's share with a permutation null rather
+than reading individual bars. This single change turned a 27\% detection rate into 100\%
+in our study. (2)~A large attribution on any process-of-care variable is a strong reason to
+validate at a site with different workflows. (3)~Do not treat SHAP as a fairness audit.
+Measurement and label bias live in the \emph{data}, and a faithful explanation of a model
+trained on biased data faithfully reproduces the bias. Two biases can even cancel in the
+explanation while their harm adds up. (4)~Budget for a small gold-standard audit; in our
+study 1{,}000 reviewed charts did more than any purely algorithmic fix.
+
+\textbf{What failed or disappointed.} We report the failures as honestly as the successes.
+\begin{itemize}
+\item \emph{The oximeter correction was only partial.} Our audit estimated
+$\hat\delta=2.0\pm0.04$ points against a planted 3.0. The cause is the 100\% ceiling: an
+over-read value clipped at 100 cannot be ``un-clipped''. With oximeter bias alone, M3 left the
+gap where it was (0.033 vs.\ 0.032). Real oximeters saturate in the same way, so this
+is probably a realistic failure and not just a bug.
+\item \emph{The label correction overshot at $u=0.5$.} The gold sample contains only about 40
+true positives from group $G$, so $\hat u=0.60\pm0.09$ over-estimated the true 0.5. The gap
+reversed to $-0.038$ with high variance ($\pm$0.08). A larger or group-stratified audit
+would be needed.
+\item \emph{Our first distributed-shortcut design was too easy to detect.} In pilot runs
+each count leaked so much that it ranked first, and the comparison with the concentrated
+flag was not fair. We re-calibrated leakage (factor 0.35$\to$0.18) to match internal AUROC
+gains \emph{before} examining explanations. Even so, the matching was imperfect: at
+$\rho=1$ the distributed shortcut gave a smaller internal gain (0.934 vs.\ 0.947).
+\item \emph{Our per-patient Shapley estimates are noisy} ($r\approx0.96$ with exact values
+at our budget). Global conclusions are robust, but single-patient explanations in our
+pipeline should not be read too literally.
+\end{itemize}
+
+\textbf{Limitations.} The simulator is additive in log-odds, which is what makes exact
+ground truth possible. Real physiology has interactions, and with interactions the
+``true'' Shapley value depends on how features are removed~\cite{janzing2020causal}.
+Grouped SHAP assumes the analyst already has a feature taxonomy. In our setting every
+process-of-care variable was a shortcut, which flatters the method. A real EHR also
+has legitimate workflow signals (e.g., an ICU consult can reflect real severity). Finally,
+our shortcuts, biases and effect sizes are stylized, chosen to be plausible rather than
+estimated from a specific hospital.
+
+%% =====================================================================
+\section{Conclusion and Future Work}
+%% =====================================================================
+
+We asked whether SHAP can catch a cheating clinical model, and built a world with known
+truth to find out. The answer is mixed. SHAP is a good shortcut detector when the shortcut
+is held in one feature, and its attribution share even predicts the external performance
+loss. Read feature by feature, it misses the same leakage spread across several innocuous
+features, but grouped and null-calibrated attributions recover it fully. SHAP explanations
+of the clinical features stay faithful even in models that cheat, which is exactly why they can
+falsely reassure. Measurement and label bias, two of the best-documented harms of clinical
+AI, are essentially invisible to SHAP and can cancel each other in the explanation. A small
+gold-standard audit was the only fix that restored both equal sensitivity and calibration.
+
+\textbf{Future directions.} (i)~Add interactions and time series to the simulator and compare
+interventional with observational and causal Shapley definitions. (ii)~Learn the feature
+taxonomy automatically (for example, by clustering features by attribution correlation) so that
+grouped SHAP does not depend on an expert. (iii)~Optimize the gold-audit design (stratified
+sampling, active selection of charts to review). (iv)~Repeat the study on real multi-site
+ICU data (e.g., eICU, MIMIC) with credentialed access, using the simulator to calibrate how
+many shortcuts are likely to be missed. (v)~Run a user study in which clinicians read
+SHAP plots from cheating and honest models, to measure whether they can tell them apart.
+
+\textbf{Code and data availability.} The simulator, Shapley estimator, all experiments and
+figure scripts are included with this report (\texttt{shortcut-xai/}), together with a
+few-second demo (\texttt{demo.py}) and a walkthrough notebook. Every number in this
+paper is generated by \texttt{experiments.py} and \texttt{make\_figures.py}.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
